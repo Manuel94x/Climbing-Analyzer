@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Análisis de escalada</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0 auto;max-width:640px;padding:16px;background:#111;color:#eee;line-height:1.4}
+label.btn,button{display:block;width:100%;box-sizing:border-box;padding:14px;margin:8px 0;border:0;border-radius:10px;background:#f08a24;color:#111;font-size:16px;font-weight:600;text-align:center}
+button{background:#2a2a2a;color:#eee;text-align:left;font-weight:400}
+.wrap{position:relative;display:none}
+video,canvas{width:100%;display:block;border-radius:10px}
+.wrap canvas{position:absolute;inset:0;height:100%;pointer-events:none}
+progress{width:100%}
+#file{display:none}
+small{color:#aaa}
+</style>
+</head>
+<body>
+<h1>Análisis de escalada</h1>
+<p><small>Graba con el cel fijo, de frente a la pared, con todo el cuerpo en cuadro y sin otras personas. Videos de hasta 3 minutos. El video no se sube a ningún servidor.</small></p>
+<label class="btn" for="file">Grabar o elegir video</label>
+<input id="file" type="file" accept="video/*">
+<p id="estado" role="status"></p>
+<progress id="barra" max="1" value="0" hidden></progress>
+<div class="wrap" id="wrap"><video id="video" playsinline muted controls preload="auto"></video><canvas id="capa"></canvas></div>
+<div id="resultado"></div>
+
+<script>
+// ---- Reglas (ajusta estos números según lo que vean al usarla) ----
+const REGLAS = { anguloCodo: 100, velCadera: 0.15, minSegundos: 2, visibilidad: 0.5 };
+
+const ang = (a,b,c) => {
+  const u=[a.x-b.x,a.y-b.y,a.z-b.z], v=[c.x-b.x,c.y-b.y,c.z-b.z];
+  const n=Math.hypot(...u)*Math.hypot(...v);
+  if(!n) return 180;
+  return Math.acos(Math.max(-1,Math.min(1,(u[0]*v[0]+u[1]*v[1]+u[2]*v[2])/n)))*180/Math.PI;
+};
+
+// cuadros: [{t, p: puntos en imagen (0-1) | null, w: puntos 3D | null}], aspecto = ancho/alto
+function analizar(cuadros, aspecto){
+  const centro=(p,i,j)=>({x:(p[i].x+p[j].x)/2*aspecto, y:(p[i].y+p[j].y)/2});
+  const eventos=[]; let inicio=null, fin=null, detectados=0;
+  const cerrar=()=>{ if(inicio!==null && fin-inicio>=REGLAS.minSegundos) eventos.push({inicio,fin}); inicio=null; };
+  cuadros.forEach((c,i)=>{
+    if(!c.p){ cerrar(); return; }
+    detectados++;
+    // velocidad de cadera medida en ~1 s, en "largos de torso" por segundo
+    let j=i; while(j>0 && c.t-cuadros[j].t<1) j--;
+    const a=cuadros[j];
+    if(!a.p || c.t-a.t<0.5){ cerrar(); return; }
+    const cad=centro(c.p,23,24), antes=centro(a.p,23,24), hom=centro(c.p,11,12);
+    const torso=Math.hypot(hom.x-cad.x,hom.y-cad.y)||1;
+    const quieto=Math.hypot(cad.x-antes.x,cad.y-antes.y)/torso/(c.t-a.t) < REGLAS.velCadera;
+    // brazo cargando: visible, mano arriba del hombro y codo cerrado
+    const doblado=[[11,13,15],[12,14,16]].some(([h,co,m])=>
+      [h,co,m].every(k=>(c.p[k].visibility??1)>=REGLAS.visibilidad) &&
+      c.p[m].y<c.p[h].y && ang(c.w[h],c.w[co],c.w[m])<REGLAS.anguloCodo);
+    if(quieto && doblado){ if(inicio===null) inicio=c.t; fin=c.t; } else cerrar();
+  });
+  cerrar();
+  return { eventos, cobertura: cuadros.length? detectados/cuadros.length : 0 };
+}
+
+if(typeof document!=='undefined'){
+const $=id=>document.getElementById(id);
+const video=$('video'), capa=$('capa'), estado=$('estado'), barra=$('barra'), res=$('resultado');
+const LINEAS=[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+const FPS=8;
+let detector=null, cuadros=[], reloj=0, ocupado=false;
+
+async function cargarDetector(){
+  if(detector) return detector;
+  const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {PoseLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+  const archivos=await FilesetResolver.forVisionTasks(base+'/wasm');
+  detector=await PoseLandmarker.createFromOptions(archivos,{
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task'},
+    runningMode:'VIDEO', numPoses:1});
+  return detector;
+}
+
+const esperar=(ev)=>new Promise((ok,mal)=>{
+  const limpiar=()=>{clearTimeout(to);video.removeEventListener(ev,bien);video.removeEventListener('error',error);};
+  const bien=()=>{limpiar();ok();};
+  const error=()=>{limpiar();mal(new Error('el navegador no puede leer este video'));};
+  const to=setTimeout(()=>{limpiar();mal(new Error('el video tardó demasiado en responder'));},10000);
+  video.addEventListener(ev,bien); video.addEventListener('error',error);
+});
+
+function dibujar(p){
+  const g=capa.getContext('2d');
+  g.clearRect(0,0,capa.width,capa.height);
+  if(!p) return;
+  g.strokeStyle='#3df58a'; g.lineWidth=Math.max(2,capa.width/200);
+  for(const [a,b] of LINEAS){ g.beginPath(); g.moveTo(p[a].x*capa.width,p[a].y*capa.height); g.lineTo(p[b].x*capa.width,p[b].y*capa.height); g.stroke(); }
+}
+
+// Abre el video en el reproductor; falla si el navegador no puede decodificarlo
+async function cargar(blob){
+  URL.revokeObjectURL(video.src);
+  const listo=esperar('loadeddata');
+  video.src=URL.createObjectURL(blob);
+  video.load();
+  video.play().then(()=>video.pause()).catch(()=>{}); // desbloquea la lectura en iPhone
+  await listo; video.pause();
+  if(!video.videoWidth) throw new Error('el navegador no puede mostrar la imagen de este video');
+}
+
+// Convierte a H.264 dentro del teléfono (solo si hace falta)
+const ARGS=['-i','entrada','-an','-vf',"scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15",
+  '-c:v','libx264','-preset','ultrafast','-crf','26','-pix_fmt','yuv420p','salida.mp4'];
+let ffmpeg=null;
+async function convertir(archivo){
+  if(archivo.size>200e6) throw new Error('el video pesa demasiado para convertirlo; recórtalo');
+  estado.textContent='Formato no compatible. Descargando el convertidor (unos 30 MB)…';
+  if(!ffmpeg){
+    const cdn='https://cdn.jsdelivr.net/npm/@ffmpeg/';
+    const {FFmpeg}=await import(cdn+'ffmpeg@0.12.10/dist/esm/index.js');
+    const nuevo=new FFmpeg();
+    // el worker debe ser del mismo origen: uno propio que importa el del CDN
+    const worker=URL.createObjectURL(new Blob(['import "'+cdn+'ffmpeg@0.12.10/dist/esm/worker.js";'],{type:'text/javascript'}));
+    const core=cdn+'core@0.12.6/dist/esm/ffmpeg-core';
+    await nuevo.load({classWorkerURL:worker,coreURL:core+'.js',wasmURL:core+'.wasm'});
+    nuevo.on('progress',({progress})=>{ if(progress>=0&&progress<=1){ barra.value=progress; estado.textContent='Convirtiendo… '+Math.round(progress*100)+'% (puede tardar varios minutos)'; } });
+    ffmpeg=nuevo;
+  }
+  barra.hidden=false; barra.value=0;
+  estado.textContent='Convirtiendo… (puede tardar varios minutos, no cierres la página)';
+  await ffmpeg.writeFile('entrada',new Uint8Array(await archivo.arrayBuffer()));
+  try{
+    if(await ffmpeg.exec(ARGS)!==0) throw new Error('no se pudo convertir este video');
+    return new Blob([await ffmpeg.readFile('salida.mp4')],{type:'video/mp4'});
+  }finally{
+    for(const f of ['entrada','salida.mp4']) await ffmpeg.deleteFile(f).catch(()=>{});
+  }
+}
+
+const mmss=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+
+$('file').addEventListener('change',async e=>{
+  const archivo=e.target.files[0];
+  if(!archivo||ocupado) return;
+  ocupado=true; cuadros=[]; res.innerHTML=''; $('wrap').style.display='block';
+  try{
+    estado.textContent='Abriendo el video…';
+    try{ await cargar(archivo); }
+    catch(_){ await cargar(await convertir(archivo)); }
+    if(!(video.duration<=180)) throw new Error('usa un video de 3 minutos o menos');
+    estado.textContent='Cargando el detector (la primera vez tarda)…';
+    const det=await cargarDetector();
+    const k=Math.min(1,720/Math.max(video.videoWidth,video.videoHeight));
+    capa.width=Math.round(video.videoWidth*k); capa.height=Math.round(video.videoHeight*k);
+    const tmp=document.createElement('canvas'); tmp.width=capa.width; tmp.height=capa.height;
+    barra.hidden=false; video.controls=false;
+    for(let t=0.01;t<video.duration;t+=1/FPS){
+      const movido=esperar('seeked'); video.currentTime=t; await movido;
+      tmp.getContext('2d').drawImage(video,0,0,tmp.width,tmp.height);
+      reloj+=1000/FPS; // MediaPipe exige tiempos siempre crecientes
+      const r=det.detectForVideo(tmp,reloj);
+      const p=r.landmarks[0]||null;
+      cuadros.push({t,p,w:r.worldLandmarks[0]||null});
+      dibujar(p);
+      barra.value=t/video.duration;
+      estado.textContent='Analizando… '+Math.round(barra.value*100)+'%';
+    }
+    mostrar(analizar(cuadros,capa.width/capa.height));
+    video.currentTime=0;
+  }catch(err){
+    estado.textContent='No se pudo analizar: '+err.message+
+      ' [tipo: '+(archivo.type||'desconocido')+', '+Math.round(archivo.size/1e6)+' MB, código: '+(video.error?video.error.code:'-')+']';
+  }
+  finally{ barra.hidden=true; video.controls=true; ocupado=false; e.target.value=''; }
+});
+
+function mostrar({eventos,cobertura}){
+  estado.textContent='Listo.';
+  const total=eventos.reduce((s,e)=>s+e.fin-e.inicio,0);
+  let h='<h2>Resultado</h2><p>Cuerpo detectado en el '+Math.round(cobertura*100)+'% del video.</p>';
+  if(cobertura<0.7) h+='<p>⚠️ Detección baja: no confíes en el resultado. Graba más cerca, con buena luz y el cuerpo completo.</p>';
+  if(eventos.length){
+    h+='<p><b>'+eventos.length+' momento(s) con brazo flexionado sin avanzar</b>, unos '+Math.round(total)+' s en total. Si estabas descansando, prueba estirar los brazos y cargar el peso en los pies. Toca uno para verlo:</p>';
+    h+=eventos.map(e=>'<button data-t="'+e.inicio+'">▶ '+mmss(e.inicio)+' · '+Math.round(e.fin-e.inicio)+' s</button>').join('');
+  } else h+='<p>No se marcaron pausas largas con los brazos flexionados. Esto solo revisa ese error.</p>';
+  res.innerHTML=h;
+}
+
+res.addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  video.currentTime=+b.dataset.t; video.play(); video.scrollIntoView({behavior:'smooth'});
+});
+
+(function pintar(){
+  if(!ocupado && cuadros.length){
+    const c=cuadros[Math.min(cuadros.length-1,Math.round(video.currentTime*FPS))];
+    dibujar(c.p);
+  }
+  requestAnimationFrame(pintar);
+})();
+}
+</script>
+</body>
+</html>
