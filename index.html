@@ -23,6 +23,7 @@ small{color:#aaa}
 <input id="file" type="file" accept="video/*">
 <p id="estado" role="status"></p>
 <progress id="barra" max="1" value="0" hidden></progress>
+<p><label>Color de líneas <input type="color" id="colorLinea" value="#00e5ff"></label> &nbsp; <label>Color de puntos <input type="color" id="colorPunto" value="#ff2d95"></label></p>
 <div class="wrap" id="wrap"><video id="video" playsinline muted controls preload="auto"></video><canvas id="capa"></canvas></div>
 <div id="resultado"></div>
 
@@ -92,8 +93,18 @@ function dibujar(p){
   const g=capa.getContext('2d');
   g.clearRect(0,0,capa.width,capa.height);
   if(!p) return;
-  g.strokeStyle='#3df58a'; g.lineWidth=Math.max(2,capa.width/200);
-  for(const [a,b] of LINEAS){ g.beginPath(); g.moveTo(p[a].x*capa.width,p[a].y*capa.height); g.lineTo(p[b].x*capa.width,p[b].y*capa.height); g.stroke(); }
+  // no dibujar lo que la cámara no ve: el modelo lo adivina
+  const visto=i=>(p[i].visibility??1)>=REGLAS.visibilidad;
+  g.strokeStyle=$('colorLinea').value; g.lineWidth=Math.max(2,capa.width/200);
+  for(const [a,b] of LINEAS){
+    if(!visto(a)||!visto(b)) continue;
+    g.beginPath(); g.moveTo(p[a].x*capa.width,p[a].y*capa.height); g.lineTo(p[b].x*capa.width,p[b].y*capa.height); g.stroke();
+  }
+  g.fillStyle=$('colorPunto').value;
+  for(const i of new Set(LINEAS.flat())){
+    if(!visto(i)) continue;
+    g.beginPath(); g.arc(p[i].x*capa.width,p[i].y*capa.height,Math.max(3,capa.width/100),0,2*Math.PI); g.fill();
+  }
 }
 
 // Abre el video en el reproductor; falla si el navegador no puede decodificarlo
